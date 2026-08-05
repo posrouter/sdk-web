@@ -1,0 +1,32 @@
+{
+  "name": "@posrouter/node-bridge",
+  "version": "0.1.0",
+  "description": "Server half of the POSRouter web SDK — holds the participant key, speaks the Lensing A-side wire to NATS, exposes it to the browser over REST + SSE.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "src",
+    "README.md",
+    ".env.example"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "express": "^4.18.0 || ^5.0.0"
+  },
+  "dependencies": {
+    "nats": "^2.29.2"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/posrouter/sdk-web.git",
+    "directory": "packages/node-bridge"
+  }
+}

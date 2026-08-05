@@ -1,0 +1,29 @@
+{
+  "name": "@posrouter/web",
+  "version": "0.1.0",
+  "description": "Browser A-side client for the POSRouter web SDK — connect / pay / void / refund over your own origin. Zero secrets, framework-agnostic.",
+  "type": "module",
+  "main": "src/index.js",
+  "module": "src/index.js",
+  "types": "types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "types",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/posrouter/sdk-web.git",
+    "directory": "packages/web"
+  }
+}

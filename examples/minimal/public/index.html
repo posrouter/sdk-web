@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>POSRouter web SDK — minimal A-side</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 620px; margin: 2rem auto; padding: 0 1rem; }
+      h1 { font-size: 1.15rem; }
+      fieldset { border: 1px solid #8884; border-radius: 8px; margin: 0 0 1rem; padding: 0.75rem 1rem 1rem; }
+      legend { padding: 0 0.4rem; opacity: 0.7; font-size: 0.85rem; }
+      label { display: block; font-size: 0.8rem; opacity: 0.75; margin-top: 0.5rem; }
+      input { width: 100%; padding: 0.4rem 0.5rem; border: 1px solid #8886; border-radius: 6px; background: transparent; color: inherit; }
+      button { padding: 0.45rem 0.9rem; border-radius: 6px; border: 1px solid #8886; background: transparent; color: inherit; cursor: pointer; margin: 0.5rem 0.4rem 0 0; }
+      button:disabled { opacity: 0.4; cursor: default; }
+      #dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #94a3b8; vertical-align: middle; margin-right: 0.4rem; }
+      #log { font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; background: #8881; border-radius: 8px; padding: 0.75rem; max-height: 260px; overflow: auto; }
+      .row { display: flex; gap: 0.6rem; } .row > div { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <h1><span id="dot"></span>POSRouter web SDK — minimal A-side</h1>
+    <p style="opacity:0.7;font-size:0.85rem">
+      Remote-only initiator over the Lensing wire. This page holds no secrets — it talks to the bridge on this origin.
+    </p>
+
+    <fieldset>
+      <legend>Lane</legend>
+      <div class="row">
+        <div><label>Terminal ID</label><input id="terminalId" /></div>
+        <div><label>Merchant ID</label><input id="merchantId" /></div>
+      </div>
+      <button id="connect">Connect</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>Transaction</legend>
+      <div class="row">
+        <div><label>Order ID</label><input id="orderId" value="ORDER-1" /></div>
+        <div><label>Amount (cents)</label><input id="amount" value="1250" inputmode="numeric" /></div>
+      </div>
+      <button id="pay" disabled>Pay</button>
+      <button id="void" disabled>Void</button>
+      <button id="refund" disabled>Refund</button>
+    </fieldset>
+
+    <div id="log"></div>
+
+    <script type="importmap">
+      { "imports": { "@posrouter/web": "/vendor/posrouter-web/index.js" } }
+    </script>
+    <script type="module">
+      import { POSRouterClient } from "@posrouter/web";
+
+      const $ = (id) => document.getElementById(id);
+      const logEl = $("log");
+      const log = (...a) => {
+        logEl.textContent += a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") + "\n";
+        logEl.scrollTop = logEl.scrollHeight;
+      };
+      const DOT = { connected: "#22c55e", reconnecting: "#f59e0b", failed: "#ef4444", idle: "#94a3b8" };
+
+      const pr = new POSRouterClient({ baseUrl: "/api" });
+
+      pr.on("state", (s) => {
+        $("dot").style.background = DOT[s] || "#94a3b8";
+        const live = s === "connected";
+        for (const id of ["pay", "void", "refund", "disconnect"]) $(id).disabled = !live;
+        log("· state", s);
+      });
+      pr.on("result", (r) => log("← result", r));
+      pr.on("natserror", (e) => log("⚠ nats", e));
+      pr.on("error", () => log("⚠ stream error"));
+
+      // Prefill from the bridge's UI defaults.
+      pr.config().then((c) => {
+        $("terminalId").value = c.defaults.terminalId || "";
+        $("merchantId").value = c.defaults.merchantId || "";
+        if (!c.keyConfigured) log("⚠ bridge has no PARTICIPANT_KEY set");
+      });
+
+      const guard = (fn) => async () => {
+        try { await fn(); } catch (e) { log("✗", e.code || "", e.message); }
+      };
+
+      $("connect").onclick = guard(async () => {
+        const r = await pr.connect({ terminalId: $("terminalId").value.trim(), merchantId: $("merchantId").value.trim() });
+        log("→ connected", r.resultSubject);
+      });
+      $("disconnect").onclick = guard(async () => { await pr.disconnect(); log("→ disconnected"); });
+      $("pay").onclick = guard(async () => {
+        const r = await pr.pay({ orderId: $("orderId").value.trim(), amount: Number($("amount").value) });
+        log("→ pay", r.subject, r.attemptId);
+      });
+      $("void").onclick = guard(async () => {
+        const r = await pr.void({ orderId: $("orderId").value.trim() });
+        log("→ void", r.subject);
+      });
+      $("refund").onclick = guard(async () => {
+        const r = await pr.refund({ orderId: $("orderId").value.trim(), amount: Number($("amount").value) });
+        log("→ refund", r.subject);
+      });
+    </script>
+  </body>
+</html>

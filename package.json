@@ -1,0 +1,18 @@
+{
+  "name": "posrouter-sdk-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "POSRouter web SDK — A-side (initiator), remote-only over the Lensing wire. Browser client + Node bridge.",
+  "type": "module",
+  "workspaces": [
+    "packages/node-bridge",
+    "packages/web",
+    "examples/minimal"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "example": "node --watch examples/minimal/server.mjs"
+  }
+}
