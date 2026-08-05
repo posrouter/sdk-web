@@ -135,6 +135,47 @@ await pr.disconnect();                                     // drop the lane
 
 `status` on a result is `approved` / `declined` / `cancelled` / `error`.
 
+### Handling the result
+
+A pay stays **pending** until the customer acts on the terminal — approves, cancels, or it
+times out. **No `result` arrives until then**, and if the customer walks away none may arrive
+at all. So:
+
+- Drive your UI from `pr.on("result", …)`, correlated by `orderId` (every result carries the
+  `orderId` + `attemptId` you sent — see the example below).
+- Show a "waiting on terminal" state between `pay()` resolving and the `result` event.
+- **Set your own timeout** for a pay that never resolves, and reconcile final status
+  server-side (the live stream is not a system of record — see §7).
+
+```js
+let currentOrderId = "ORDER-9";
+
+pr.on("result", (r) => {
+  if (r.orderId !== currentOrderId) return;             // correlate to your order
+  switch (r.status) {
+    case "approved":  /* success — r.transactionId, r.amount */ break;
+    case "declined":  break;
+    case "cancelled":
+      // Distinguish who cancelled via r.metadata.cancelReason:
+      //   "user_cancel"     → customer cancelled on the terminal
+      //   "initiator_void"  → you called void() (see below)
+      break;
+    case "error":     break;
+  }
+});
+```
+
+Example `cancelled` result (customer cancelled on the terminal):
+
+```json
+{ "status": "cancelled", "orderId": "ORDER-9", "attemptId": "ORDER-9#1",
+  "amount": 1250, "currency": "NZD", "message": "Cancelled on terminal",
+  "metadata": { "cancelReason": "user_cancel" } }
+```
+
+A successful `void()` surfaces here too — as a `cancelled` result with
+`metadata.cancelReason === "initiator_void"`.
+
 ---
 
 ## 5. Error handling
