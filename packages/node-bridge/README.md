@@ -90,7 +90,7 @@ to `normalizeConfig` shape:
 | `targetScheme` | `TARGET_SCHEME` | `ezypos://` |
 | `currency` | `CURRENCY` | `NZD` |
 | `natsUrlOverride` | `NATS_URL_OVERRIDE` | — |
-| `natsToken` | `NATS_TOKEN` | — (skip `/init` if set) |
+| `natsToken` | `NATS_TOKEN` | — ⚠️ internal/testing only: skips `/init` by supplying a pre-minted NATS token. This token embeds the shared salt — **never distribute it to a partner.** Partners use `participantKey` (the `/init` handshake) so the salt/token stay server-side. |
 | `defaultTerminalId` | `DEFAULT_TERMINAL_ID` | `TID001` |
 | `defaultMerchantId` | `DEFAULT_MERCHANT_ID` | — |
 
