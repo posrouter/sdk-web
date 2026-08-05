@@ -25,13 +25,20 @@ export class POSRouterClient {
    * @param {typeof fetch} [opts.fetch]      Override fetch (tests / SSR).
    */
   constructor(opts = {}) {
-    this.baseUrl = (opts.baseUrl || "/api").replace(/\/$/, "");
+    this.baseUrl = (opts.baseUrl || "/api").replace(/\/+$/, "");
     this._fetch = opts.fetch || globalThis.fetch?.bind(globalThis);
+    this._ES = opts.EventSource || globalThis.EventSource;
+    // A client-minted, unguessable id, sent explicitly on EVERY request (query
+    // on the SSE stream, header on POSTs) so the stream and the verbs land in
+    // the SAME bridge session — no first-paint Set-Cookie race.
+    this.sessionId = opts.sessionId || genSessionId();
     this._listeners = new Map(); // event -> Set<fn>
     this._es = null;
     this.state = "idle";
     this.lane = null; // { terminalId, merchantId, subMerchantId } after connect()
-    if (opts.autoStream !== false) this.openStream();
+    // SSR / test envs may lack EventSource — don't crash the constructor; the
+    // caller can openStream() later in a browser (or inject opts.EventSource).
+    if (opts.autoStream !== false && this._ES) this.openStream();
   }
 
   // ── events ──────────────────────────────────────────────────────────────
@@ -59,8 +66,16 @@ export class POSRouterClient {
   // ── SSE result stream ───────────────────────────────────────────────────
   openStream() {
     if (this._es) return;
-    // withCredentials so the bridge's session cookie (pr_sid) rides along.
-    this._es = new EventSource(`${this.baseUrl}/events`, { withCredentials: true });
+    if (!this._ES) {
+      throw new POSRouterClientError(
+        "NO_EVENTSOURCE",
+        "no EventSource in this environment — open the stream in a browser or pass opts.EventSource"
+      );
+    }
+    // sid in the query (EventSource can't set headers); withCredentials keeps
+    // the cookie fallback working for same-origin callers.
+    const url = `${this.baseUrl}/events?sid=${encodeURIComponent(this.sessionId)}`;
+    this._es = new this._ES(url, { withCredentials: true });
     this._es.addEventListener("open", () => this._emit("open"));
     this._es.addEventListener("state", (ev) => {
       const s = safeParse(ev.data)?.state;
@@ -72,7 +87,17 @@ export class POSRouterClient {
     this._es.addEventListener("result", (ev) => this._emit("result", safeParse(ev.data)));
     this._es.addEventListener("raw", (ev) => this._emit("raw", safeParse(ev.data)));
     this._es.addEventListener("natserror", (ev) => this._emit("natserror", safeParse(ev.data)));
-    this._es.addEventListener("error", (ev) => this._emit("error", ev));
+    this._es.addEventListener("error", (ev) => {
+      // readyState 2 = CLOSED (terminal, EventSource won't retry). 0 = the normal
+      // transient reconnect — leave state alone and let it come back.
+      // NOTE: results the bridge emitted during a gap are NOT replayed yet (no
+      // Last-Event-ID buffer) — see the SDK README "Known limitations".
+      if (this._es && this._es.readyState === 2) {
+        this.state = "failed";
+        this._emit("state", "failed");
+      }
+      this._emit("error", ev);
+    });
   }
 
   closeStream() {
@@ -115,10 +140,12 @@ export class POSRouterClient {
     return r;
   }
 
-  /** Tear down the client entirely (closes the SSE stream). */
+  /** Tear down the client entirely (closes the SSE stream, resets state). */
   destroy() {
     this.closeStream();
     this._listeners.clear();
+    this.state = "idle";
+    this.lane = null;
   }
 
   _verb(verb, req = {}) {
@@ -130,7 +157,10 @@ export class POSRouterClient {
 
   // ── transport ──────────────────────────────────────────────────────────
   async _get(path) {
-    const res = await this._fetch(`${this.baseUrl}${path}`, { credentials: "include" });
+    const res = await this._fetch(`${this.baseUrl}${path}`, {
+      credentials: "include",
+      headers: { "X-PR-Session-Id": this.sessionId },
+    });
     return this._json(res);
   }
 
@@ -138,21 +168,29 @@ export class POSRouterClient {
     const res = await this._fetch(`${this.baseUrl}${path}`, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-PR-Session-Id": this.sessionId },
       body: JSON.stringify(body || {}),
     });
     return this._json(res);
   }
 
   async _json(res) {
+    const text = await res.text().catch(() => "");
     let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      /* non-JSON error body */
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        /* non-JSON body — handled below */
+      }
     }
     if (!res.ok) {
       throw new POSRouterClientError(data?.code || `HTTP_${res.status}`, data?.error || `HTTP ${res.status}`);
+    }
+    if (data === null && text) {
+      // 2xx but not JSON — a reverse proxy / login wall returning HTML. Surface
+      // it instead of resolving null and letting the caller crash on `.defaults`.
+      throw new POSRouterClientError("BAD_RESPONSE", "expected JSON from the bridge (got a non-JSON 2xx response)");
     }
     return data;
   }
@@ -172,6 +210,17 @@ function safeParse(s) {
   } catch {
     return { raw: s };
   }
+}
+
+// Unguessable session id. Matches the bridge's accepted shape ([A-Za-z0-9_-], 8–100).
+function genSessionId() {
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  if (c?.getRandomValues) {
+    const b = c.getRandomValues(new Uint8Array(16));
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+  return "s-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
 }
 
 export default POSRouterClient;

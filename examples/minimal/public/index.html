@@ -72,14 +72,17 @@
       });
       pr.on("result", (r) => log("← result", r));
       pr.on("natserror", (e) => log("⚠ nats", e));
-      pr.on("error", () => log("⚠ stream error"));
+      // 'error' fires on routine SSE reconnects too; a real outage surfaces as
+      // state 'failed' (red dot), so we don't spam the log on every blip.
 
       // Prefill from the bridge's UI defaults.
-      pr.config().then((c) => {
-        $("terminalId").value = c.defaults.terminalId || "";
-        $("merchantId").value = c.defaults.merchantId || "";
-        if (!c.keyConfigured) log("⚠ bridge has no PARTICIPANT_KEY set");
-      });
+      pr.config()
+        .then((c) => {
+          $("terminalId").value = c.defaults.terminalId || "";
+          $("merchantId").value = c.defaults.merchantId || "";
+          if (!c.keyConfigured) log("⚠ bridge has no PARTICIPANT_KEY set");
+        })
+        .catch((e) => log("✗ config", e.code || "", e.message));
 
       const guard = (fn) => async () => {
         try { await fn(); } catch (e) { log("✗", e.code || "", e.message); }

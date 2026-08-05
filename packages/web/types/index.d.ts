@@ -5,10 +5,14 @@ export type LaneState = "idle" | "connected" | "reconnecting" | "failed";
 export interface POSRouterClientOptions {
   /** Origin-relative base where the bridge router is mounted. Default "/api". */
   baseUrl?: string;
-  /** Open the SSE result stream on construction. Default true. */
+  /** Open the SSE result stream on construction (skipped if no EventSource). Default true. */
   autoStream?: boolean;
   /** Override fetch (tests / SSR). */
   fetch?: typeof fetch;
+  /** Override EventSource (tests / SSR / older webviews). */
+  EventSource?: typeof EventSource;
+  /** Supply the session id instead of letting the client mint one (advanced). */
+  sessionId?: string;
 }
 
 export interface ConnectRequest {
@@ -71,6 +75,8 @@ export interface PaymentResult {
   status?: string;
   orderId?: string;
   attemptId?: string;
+  /** Present instead of the parsed fields when the wire payload wasn't valid JSON. */
+  raw?: string;
   [k: string]: unknown;
 }
 
@@ -83,6 +89,7 @@ export type POSRouterEvent =
   | "error";
 
 export class POSRouterClientError extends Error {
+  constructor(code: string, message: string);
   code: string;
 }
 
@@ -91,13 +98,22 @@ export class POSRouterClient {
 
   readonly state: LaneState;
   readonly lane: ConnectRequest | null;
+  /** Normalized base URL the client posts to. */
+  readonly baseUrl: string;
+  /** The session id sent on every request (query on the stream, header on POSTs). */
+  readonly sessionId: string;
 
   on(event: "state", fn: (state: LaneState) => void): () => void;
   on(event: "result", fn: (result: PaymentResult) => void): () => void;
   on(event: "raw", fn: (raw: { subject: string; data: string }) => void): () => void;
   on(event: "natserror", fn: (err: { detail: unknown }) => void): () => void;
   on(event: "open" | "error", fn: (ev: unknown) => void): () => void;
-  off(event: POSRouterEvent, fn: (...args: unknown[]) => void): void;
+
+  off(event: "state", fn: (state: LaneState) => void): void;
+  off(event: "result", fn: (result: PaymentResult) => void): void;
+  off(event: "raw", fn: (raw: { subject: string; data: string }) => void): void;
+  off(event: "natserror", fn: (err: { detail: unknown }) => void): void;
+  off(event: "open" | "error", fn: (ev: unknown) => void): void;
 
   openStream(): void;
   closeStream(): void;

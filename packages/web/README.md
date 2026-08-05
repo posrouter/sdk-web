@@ -39,8 +39,14 @@ new POSRouterClient({
   baseUrl: "/api",      // where the bridge router is mounted (default "/api")
   autoStream: true,     // open the SSE result stream immediately (default true)
   fetch,                // override fetch (tests / SSR)
+  EventSource,          // override EventSource (tests / SSR / old webviews)
+  sessionId,            // supply the session id instead of minting one (advanced)
 });
 ```
+
+In SSR / Node without `EventSource`, construction won't crash — the stream just
+isn't opened; call `openStream()` in the browser (or inject `EventSource`). Calling
+`openStream()` with no `EventSource` throws `POSRouterClientError("NO_EVENTSOURCE")`.
 
 ### Events
 
@@ -65,7 +71,10 @@ Errors reject with `POSRouterClientError` carrying a `code` (e.g. `NOT_CONNECTED
 
 - Results only arrive on the **connected lane** (terminal + merchant). The client sends the active
   lane on every verb so the bridge can reject a mismatch.
-- The SSE stream relies on the bridge's `pr_sid` session cookie — requests go out with
-  `credentials: "include"`, so serve the client and the bridge on the **same origin** (or configure
-  CORS credentials + cookie `SameSite` accordingly).
+- The client mints its own `sessionId` and sends it explicitly (query on the stream, header on
+  POSTs), so the stream and the verbs always share one bridge session — no first-paint race. Serve
+  the client and the bridge on the **same origin** (the bridge emits no CORS headers by default).
+- A real NATS outage surfaces as state `"failed"`; routine SSE reconnects fire an `error` event but
+  leave state intact. **Results emitted during a reconnect gap are not replayed** (no `Last-Event-ID`
+  buffer yet) — confirm final outcomes out-of-band for anything that must not be missed.
 - TypeScript types ship in [`types/index.d.ts`](types/index.d.ts).

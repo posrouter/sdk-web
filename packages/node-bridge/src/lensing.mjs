@@ -216,9 +216,13 @@ export class LensingHub {
   _watch() {
     (async () => {
       for await (const s of this.nc.status()) {
-        if (s.type === "disconnect") this._natsState = "reconnecting";
-        else if (s.type === "reconnect") this._natsState = "connected";
-        else if (s.type === "error") {
+        if (s.type === "disconnect") {
+          this._natsState = "reconnecting";
+          this._fanHubState("reconnecting");
+        } else if (s.type === "reconnect") {
+          this._natsState = "connected";
+          this._fanHubState("connected");
+        } else if (s.type === "error") {
           // NATS reports permission violations asynchronously — surface to every session.
           for (const sess of this.sessions.values()) sess.emit("natserror", { detail: s.data ?? "error" });
         }
@@ -227,7 +231,32 @@ export class LensingHub {
     this.nc.closed().then(() => {
       this.nc = null;
       this._natsState = "failed";
+      this._fanHubState("failed");
     });
+  }
+
+  // Surface hub-level NATS liveness to the browser: only connected lanes care
+  // (an idle session has nothing at stake). Without this a NATS outage would
+  // leave every session showing "connected" while every publish throws.
+  _fanHubState(hubState) {
+    for (const sess of this.sessions.values()) sess._onHubState(hubState);
+  }
+
+  // Graceful teardown for embedders that create/destroy the bridge in-process
+  // (tests, dev-server HMR). Drops every session, then drains the shared NATS
+  // connection. Safe to call more than once.
+  async close() {
+    for (const sid of [...this.sessions.keys()]) this.dropSession(sid);
+    const nc = this.nc;
+    this.nc = null;
+    this._natsState = "idle";
+    if (nc) {
+      try {
+        await nc.drain();
+      } catch {
+        /* already closing */
+      }
+    }
   }
 
   session(sid) {
@@ -326,6 +355,16 @@ export class Session extends EventEmitter {
 
   touch() {
     this.lastSeen = Date.now();
+  }
+
+  // Hub-level NATS liveness → this session's state, but only while it holds a
+  // lane. Reconnect restores "connected"; a dead connection surfaces "failed"
+  // so the browser stops showing green mid-outage.
+  _onHubState(hubState) {
+    if (!this.scope) return;
+    if (hubState === "reconnecting") this._setState("reconnecting");
+    else if (hubState === "connected") this._setState("connected");
+    else if (hubState === "failed") this._setState("failed");
   }
 
   addSse(res) {

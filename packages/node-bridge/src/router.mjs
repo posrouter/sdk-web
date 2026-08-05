@@ -50,9 +50,16 @@ export function createBridgeRouter(opts = {}) {
   router.lensingHub = hub;
   router.use(express.json());
 
-  // Ensure every request carries a session id (req.sid) before any handler runs.
+  // Ensure every request carries a NON-EMPTY session id (req.sid) before any
+  // handler runs. A blank/undefined sid would merge every browser into one
+  // shared session (cross-talk of lanes and results), so reject it outright —
+  // this guards a host that supplies a broken custom resolveSessionId.
   router.use((req, res, next) => {
-    req.sid = resolveSessionId(req, res);
+    const sid = resolveSessionId(req, res);
+    if (typeof sid !== "string" || sid.trim() === "") {
+      return res.status(400).json({ error: "could not resolve a session id", code: "NO_SESSION" });
+    }
+    req.sid = sid;
     next();
   });
 
@@ -105,11 +112,11 @@ export function createBridgeRouter(opts = {}) {
   router.post("/connect", async (req, res) => {
     try {
       if (!cfg.participantKey && !cfg.natsToken) {
-        return res.status(400).json({ error: "participantKey (or natsToken) not configured on the bridge" });
+        return res.status(400).json({ error: "participantKey (or natsToken) not configured on the bridge", code: "NOT_CONFIGURED" });
       }
       const { terminalId, merchantId, subMerchantId } = req.body || {};
-      if (!terminalId || !merchantId) {
-        return res.status(400).json({ error: "terminalId and merchantId are required" });
+      if (!nonBlank(terminalId) || !nonBlank(merchantId)) {
+        return res.status(400).json({ error: "terminalId and merchantId are required", code: "VALIDATION" });
       }
       const info = await hub.session(req.sid).connect({ terminalId, merchantId, subMerchantId });
       res.json({ ok: true, ...info });
@@ -120,7 +127,10 @@ export function createBridgeRouter(opts = {}) {
 
   router.post("/pay", (req, res) => {
     try {
-      const sent = hub.session(req.sid).publishPay(normalizeTxn(req.body));
+      const txn = normalizeTxn(req.body);
+      const bad = validateTxn(txn, { requireAmount: true });
+      if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
+      const sent = hub.session(req.sid).publishPay(txn);
       emitAudit(onAudit, req, "pay", sent);
       res.json({ ok: true, ...sent });
     } catch (e) {
@@ -130,7 +140,10 @@ export function createBridgeRouter(opts = {}) {
 
   router.post("/void", (req, res) => {
     try {
-      const sent = hub.session(req.sid).publishVoid(normalizeTxn(req.body));
+      const txn = normalizeTxn(req.body);
+      const bad = validateTxn(txn, { requireAmount: false });
+      if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
+      const sent = hub.session(req.sid).publishVoid(txn);
       emitAudit(onAudit, req, "void", sent);
       res.json({ ok: true, ...sent });
     } catch (e) {
@@ -140,7 +153,10 @@ export function createBridgeRouter(opts = {}) {
 
   router.post("/refund", (req, res) => {
     try {
-      const sent = hub.session(req.sid).publishRefund(normalizeTxn(req.body));
+      const txn = normalizeTxn(req.body);
+      const bad = validateTxn(txn, { requireAmount: true });
+      if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
+      const sent = hub.session(req.sid).publishRefund(txn);
       emitAudit(onAudit, req, "refund", sent);
       res.json({ ok: true, ...sent });
     } catch (e) {
@@ -153,12 +169,22 @@ export function createBridgeRouter(opts = {}) {
     res.json({ ok: true });
   });
 
-  if (opts.prewarm !== false) {
+  if (opts.prewarm !== false && (cfg.participantKey || cfg.natsToken)) {
     // Pre-warm the shared NATS connection so the first Connect is subscribe-only.
-    hub.warm().catch(() => {
-      /* deferred; connects lazily on first use */
+    // Skip entirely when unconfigured — no point hitting the gateway with no key.
+    hub.warm().catch((e) => {
+      // Deferred; connects lazily on first use. Surface it though — a wrong key
+      // would otherwise stay invisible until the first /connect fails.
+      console.warn(`[posrouter] NATS pre-warm deferred: ${e?.message || e}`);
     });
   }
+
+  // Graceful teardown for in-process reloads (tests, HMR). Without this, each
+  // createBridgeRouter() leaks a NATS connection (reconnect forever) + a reaper.
+  router.dispose = async () => {
+    clearInterval(reaper);
+    await hub.close();
+  };
 
   return router;
 }
@@ -167,7 +193,8 @@ export function createBridgeRouter(opts = {}) {
 export function normalizeConfig(c) {
   return {
     participantCode: (c.participantCode || "GPOS").trim(),
-    participantKey: c.participantKey || "",
+    // Trim: a trailing newline from an env file silently breaks the /init HMAC.
+    participantKey: (c.participantKey || "").trim(),
     gatewayBaseUrl: c.gatewayBaseUrl || "https://gateway.posrouter.com",
     acquirerCode: (c.acquirerCode || "SUPY").trim(),
     targetPackageName: c.targetPackageName || "ezypay.com.globe.cardpos",
@@ -199,21 +226,27 @@ export function configFromEnv(env = process.env) {
   });
 }
 
-// ── helpers (from index.mjs) ─────────────────────────────────────────────────
+// ── helpers ───────────────────────────────────────────────────────────────
+const SID_RE = /^[A-Za-z0-9_-]{8,100}$/;
+
+// Session-id resolution. The SDK browser client mints its OWN id and sends it
+// explicitly (query `?sid=` on the SSE stream, header `X-PR-Session-Id` on POSTs)
+// — this is what makes the stream and the verbs land in the SAME session without
+// racing a Set-Cookie on first paint. A cookie is the fallback for callers that
+// don't send one (e.g. curl, a non-SDK page).
 function defaultResolveSessionId(cookieName) {
   return (req, res) => {
+    const explicit = explicitSid(req);
+    if (explicit) return explicit;
+
     let sid = cookieValue(req, cookieName);
     if (!sid) {
       sid = crypto.randomUUID();
-      const https = req.secure || req.headers["x-forwarded-proto"] === "https";
+      // Behind multi-hop proxies x-forwarded-proto can be a comma list.
+      const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+      const https = req.secure || proto === "https";
       // Minimal Set-Cookie without pulling in cookie-parser.
-      const parts = [
-        `${cookieName}=${sid}`,
-        "HttpOnly",
-        "SameSite=Lax",
-        "Path=/",
-        `Max-Age=${24 * 60 * 60}`,
-      ];
+      const parts = [`${cookieName}=${sid}`, "HttpOnly", "SameSite=Lax", "Path=/", `Max-Age=${24 * 60 * 60}`];
       if (https) parts.push("Secure");
       res.append("Set-Cookie", parts.join("; "));
     }
@@ -221,22 +254,56 @@ function defaultResolveSessionId(cookieName) {
   };
 }
 
+function explicitSid(req) {
+  const fromQuery = typeof req.query?.sid === "string" ? req.query.sid : "";
+  const h = req.headers["x-pr-session-id"];
+  const fromHeader = typeof h === "string" ? h : Array.isArray(h) ? h[0] : "";
+  const cand = (fromQuery || fromHeader || "").trim();
+  return SID_RE.test(cand) ? cand : "";
+}
+
 function cookieValue(req, name) {
   const raw = req.headers.cookie || "";
   for (const part of raw.split(";")) {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
-    if (part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+    if (part.slice(0, idx).trim() !== name) continue;
+    const val = part.slice(idx + 1).trim();
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      // A corrupt percent-sequence (set by another app on the domain) must not
+      // 500 every request — treat it as "no cookie" so a fresh sid is minted.
+      return "";
+    }
   }
   return "";
+}
+
+function nonBlank(v) {
+  return typeof v === "string" ? v.trim() !== "" : v != null && String(v).trim() !== "";
+}
+
+// Validate a money-moving verb BEFORE it hits a real terminal lane. The wire
+// core will happily publish amount:null / attemptId:"undefined#1" otherwise.
+function validateTxn(txn, { requireAmount }) {
+  if (!nonBlank(txn.orderId)) return "orderId is required";
+  if (requireAmount) {
+    if (!Number.isSafeInteger(txn.amount) || txn.amount <= 0) {
+      return "amount must be a positive integer in minor units (cents)";
+    }
+  }
+  return null;
 }
 
 function normalizeTxn(body = {}) {
   return {
     terminalId: body.terminalId,
     merchantId: body.merchantId,
-    orderId: body.orderId,
-    amount: body.amount != null ? Math.round(Number(body.amount)) : undefined,
+    orderId: typeof body.orderId === "string" ? body.orderId.trim() : body.orderId,
+    // Keep the raw numeric value (do NOT round) so validateTxn can reject a
+    // fractional amount — silently rounding 12.5 → 13 would mask a units bug.
+    amount: body.amount != null ? Number(body.amount) : undefined,
     method: body.method || undefined,
     remark: body.remark || undefined,
     subMerchantId: body.subMerchantId || undefined,
@@ -249,17 +316,22 @@ function emitAudit(onAudit, req, action, sent) {
   if (!onAudit) return;
   const p = sent.payload || {};
   try {
-    onAudit({
-      t: new Date().toISOString(),
-      sid: String(req.sid || "").slice(0, 8),
-      action,
-      terminalId: p.terminalId,
-      merchantId: p.merchantId,
-      orderId: p.orderId,
-      attemptId: sent.attemptId,
-      amount: p.amount,
-      subject: sent.subject,
-    });
+    // Pass the full sid (let the sink truncate) AND req, so a host that
+    // authenticates users can attribute the action to a person.
+    onAudit(
+      {
+        t: new Date().toISOString(),
+        sid: String(req.sid || ""),
+        action,
+        terminalId: p.terminalId,
+        merchantId: p.merchantId,
+        orderId: p.orderId,
+        attemptId: sent.attemptId,
+        amount: p.amount,
+        subject: sent.subject,
+      },
+      req
+    );
   } catch {
     /* an audit sink throwing must never break a payment */
   }
@@ -267,6 +339,13 @@ function emitAudit(onAudit, req, action, sent) {
 
 function sendErr(res, e) {
   const code = e instanceof LensingError ? e.code : "ERROR";
-  const status = code === "NOT_CONNECTED" || code === "LANE_MISMATCH" ? 409 : 500;
-  res.status(status).json({ error: e.message, code });
+  if (code === "NOT_CONNECTED" || code === "LANE_MISMATCH") {
+    return res.status(409).json({ error: e.message, code });
+  }
+  // GATEWAY_ERROR / NATS / unexpected: the raw message can carry upstream error
+  // bodies and internal NATS topology (nats://host:4222). Log server-side, send
+  // the browser only a code + generic text.
+  console.error(`[posrouter] ${code}: ${e?.message || e}`);
+  const status = code === "GATEWAY_ERROR" ? 502 : 500;
+  res.status(status).json({ error: "bridge could not complete the request", code });
 }

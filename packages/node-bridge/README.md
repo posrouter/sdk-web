@@ -41,13 +41,23 @@ app.listen(8787);
 | Option | Type | Default | |
 |---|---|---|---|
 | `config` | object | — | Bridge config (below). Build with `configFromEnv()` or by hand. |
-| `resolveSessionId` | `(req, res) => string` | `pr_sid` cookie | How each browser session is identified (its own lane + results). |
-| `onAudit` | `(entry) => void` | — | Called after each pay/void/refund with `{ t, sid, action, terminalId, merchantId, orderId, attemptId, amount, subject }`. |
-| `sidCookie` | string | `"pr_sid"` | Session-id cookie name (default resolver only). |
+| `resolveSessionId` | `(req, res) => string` | explicit sid → `pr_sid` cookie | How each browser session is identified (its own lane + results). Must return a non-empty string; a blank value is rejected with `400 NO_SESSION` rather than merging browsers into one session. |
+| `onAudit` | `(entry, req) => void` | — | Called after each pay/void/refund with `{ t, sid, action, terminalId, merchantId, orderId, attemptId, amount, subject }` **and** the Express `req` (so a host can attribute the action to its authenticated user). |
+| `sidCookie` | string | `"pr_sid"` | Session-id cookie name (fallback resolver only). |
 | `reapIdleMs` | number | `900000` | Reap TTL for tab-closed idle sessions. |
 | `prewarm` | boolean | `true` | Warm the shared NATS connection at mount. |
 
-Returns an `express.Router` with `.lensingHub` attached for advanced use.
+Returns an `express.Router` with `.lensingHub` attached for advanced use and an
+async `.dispose()` — call it on shutdown / in-process reload (tests, HMR) to clear
+the reaper and drain the NATS connection; without it each `createBridgeRouter()`
+leaks a connection.
+
+### Sessions
+
+`@posrouter/web` mints its own id and sends it explicitly — `?sid=` on the SSE
+stream, `X-PR-Session-Id` header on POSTs — so the stream and the verbs share one
+session with no first-paint cookie race. Non-SDK callers fall back to the `pr_sid`
+cookie. Ids must match `[A-Za-z0-9_-]{8,100}`.
 
 ### Endpoints (relative to the mount path)
 
@@ -61,7 +71,9 @@ Returns an `express.Router` with `.lensingHub` attached for advanced use.
 | `POST` | `/refund` | `{ orderId, amount, currency?, attemptId? }`. |
 | `POST` | `/disconnect` | Drop the lane. |
 
-Amounts are integer **minor units** (cents).
+Amounts are integer **minor units** (cents). `/pay` and `/refund` reject a missing/blank
+`orderId` or a non-positive / non-integer `amount` with `400 VALIDATION` **before** anything
+reaches the terminal — the wire core would otherwise publish `amount:null` / `attemptId:"undefined#1"`.
 
 ## Config
 
@@ -88,9 +100,17 @@ The raw wire core, for building your own transport (Workers, WebSocket, etc.):
 `LensingHub`, `Session`, `LensingError`, `subjects`, `computeSignature`, `fetchNatsCredentials`,
 `buildPayPayload`, `buildVoidPayload`, `buildRefundPayload`, `defaultAttemptId`.
 
-## Not here yet
+## Known limitations
 
-- Level-3 asymmetric identity (this is Level-2 symmetric HMAC only).
-- Publish to a registry (GitHub Packages config is staged in `package.json`).
-- Concurrency beyond one shared participant connection is handled (per-session lanes), but
-  a single bridge process shares one NATS identity — shard by process for hard tenant isolation.
+- **SSE result replay.** The `/events` stream carries no `id:` / `Last-Event-ID` buffer,
+  so a `result` emitted during a network gap (between an EventSource drop and its
+  auto-reconnect) is not re-delivered. A durable integration should confirm outcomes
+  out-of-band (e.g. an order-status poll), not rely solely on the live stream.
+- **Cross-origin.** The client sends `credentials`/explicit sid, but this router emits no
+  CORS headers — mount it **same-origin** with the page. For a cross-origin split, add CORS
+  (`Access-Control-Allow-Origin` + credentials) and, if you also want the cookie fallback,
+  `SameSite=None; Secure`.
+- **Level-3** asymmetric identity is not implemented (this is Level-2 symmetric HMAC only).
+- **Registry publish** is staged in `package.json` (GitHub Packages) but not yet done.
+- **Tenant isolation.** Per-session lanes are isolated, but a single bridge process shares
+  one NATS identity — shard by process for hard multi-tenant isolation.
