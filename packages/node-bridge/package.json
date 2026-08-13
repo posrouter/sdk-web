@@ -1,6 +1,6 @@
 {
   "name": "@posrouter/node-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Server half of the POSRouter web SDK — holds the participant key, speaks the Lensing A-side wire to NATS, exposes it to the browser over REST + SSE.",
   "type": "module",
   "main": "src/index.mjs",
