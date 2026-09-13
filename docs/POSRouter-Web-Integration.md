@@ -116,6 +116,26 @@ await pr.pay({ orderId: "ORDER-9", amount: 1250, remark: "Table 4" });
 actual **payment outcome arrives asynchronously on the `result` event**, so drive your UI
 from `pr.on("result", …)`, not from the `pay()` return value.
 
+### Payment method
+
+`pay()` takes an optional `method`. **Omit it (or pass `"selection"`) to let the remote
+terminal show its own method picker**; pass a concrete value to go straight to that method:
+
+```js
+await pr.pay({ orderId: "ORDER-9", amount: 1250, method: "selection" });   // terminal picks
+```
+
+| `method` | Terminal behaviour |
+|---|---|
+| *(omitted)* / `"selection"` | Terminal renders its method picker (card / EFTPOS / QR …). |
+| `"emv_card"` | Contact / contactless bank card. |
+| `"skyzer"` | EFTPOS / UnionPay via the Skyzer terminal app. |
+| `"show_qr_code"` | Customer-presented QR (WeChat Pay / Alipay). |
+
+Web is remote-only, so method selection always renders on the remote terminal. You can also
+pass `metadata` (an object carried end-to-end and echoed back on the result); `subMerchantId`
+belongs on `connect()`.
+
 ### Void and refund
 
 ```js
@@ -175,6 +195,10 @@ Example `cancelled` result (customer cancelled on the terminal):
 
 A successful `void()` surfaces here too — as a `cancelled` result with
 `metadata.cancelReason === "initiator_void"`.
+
+Beyond `cancelReason`, a result's `metadata` may also carry — when the acquirer reports them
+— `surcharge` and `tip` (minor units, as strings) and card details `cardScheme`, `cardLast4`,
+`cardEntryMode`, `authCode`. All optional; a key is present only when the terminal returns it.
 
 ---
 
