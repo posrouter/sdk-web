@@ -164,6 +164,18 @@ export function createBridgeRouter(opts = {}) {
     }
   });
 
+  // Status query (reconcile a lost pay/refund). NATS request/reply, not the SSE stream: the answers
+  // come back in THIS response. Empty `answers` = unknown (no terminal recorded the order), not failed.
+  router.post("/query", async (req, res) => {
+    try {
+      const result = await hub.session(req.sid).query(req.body || {});
+      emitAudit(onAudit, req, "query", { subject: result.subject, orderId: result.orderId });
+      res.json({ ok: true, ...result });
+    } catch (e) {
+      sendErr(res, e);
+    }
+  });
+
   router.post("/disconnect", (req, res) => {
     hub.session(req.sid).close();
     res.json({ ok: true });

@@ -36,6 +36,7 @@ export class POSRouterClient {
     this._es = null;
     this.state = "idle";
     this.lane = null; // { terminalId, merchantId, subMerchantId } after connect()
+    this._abandoned = new Set(); // orders cancelled locally (cancelPendingPayment) — result events suppressed
     // SSR / test envs may lack EventSource — don't crash the constructor; the
     // caller can openStream() later in a browser (or inject opts.EventSource).
     if (opts.autoStream !== false && this._ES) this.openStream();
@@ -84,7 +85,13 @@ export class POSRouterClient {
         this._emit("state", s);
       }
     });
-    this._es.addEventListener("result", (ev) => this._emit("result", safeParse(ev.data)));
+    this._es.addEventListener("result", (ev) => {
+      const r = safeParse(ev.data);
+      // Locally abandoned (cancelPendingPayment) → don't surface, but still let listeners reconcile
+      // via queryStatus if they choose. Does NOT stop the terminal.
+      if (r && this._isAbandoned(r)) return;
+      this._emit("result", r);
+    });
     this._es.addEventListener("raw", (ev) => this._emit("raw", safeParse(ev.data)));
     this._es.addEventListener("natserror", (ev) => this._emit("natserror", safeParse(ev.data)));
     this._es.addEventListener("error", (ev) => {
@@ -140,10 +147,41 @@ export class POSRouterClient {
     return r;
   }
 
+  /**
+   * Reconcile a lost pay/refund: ask terminals for the final status of `orderId`. Resolves with
+   * `{ queryId, orderId, answers }` — the answers come back in THIS promise, NOT via the `result`
+   * event. An empty `answers` means "unknown" (no terminal recorded it), not "failed".
+   * @param {{orderId:string, terminalId?:string, attemptId?:string, operation?:"pay"|"refund", subMerchantId?:string, timeoutMs?:number}} req
+   */
+  async queryStatus(req = {}) {
+    if (!this.lane) throw new POSRouterClientError("NOT_CONNECTED", "call connect() before queryStatus()");
+    return this._post("/query", req || {});
+  }
+
+  /**
+   * Stop surfacing a pending payment's `result` locally — the browser equivalent of the native
+   * `cancelPendingPayment`. LOCAL ONLY: it does NOT notify the terminal, so a charge already in
+   * progress there can still complete (reconcile with `queryStatus`). Pass `attemptId` to scope to
+   * one try, or omit to suppress every result for the order.
+   */
+  cancelPendingPayment(orderId, attemptId = null) {
+    if (!orderId) return;
+    this._abandoned.add(attemptId ? `${orderId}|${attemptId}` : String(orderId));
+  }
+
+  _isAbandoned(result) {
+    if (!result || !result.orderId || this._abandoned.size === 0) return false;
+    return (
+      this._abandoned.has(String(result.orderId)) ||
+      (result.attemptId != null && this._abandoned.has(`${result.orderId}|${result.attemptId}`))
+    );
+  }
+
   /** Tear down the client entirely (closes the SSE stream, resets state). */
   destroy() {
     this.closeStream();
     this._listeners.clear();
+    this._abandoned.clear();
     this.state = "idle";
     this.lane = null;
   }

@@ -1,6 +1,6 @@
 {
   "name": "@posrouter/web",
-  "version": "0.1.1",
+  "version": "1.6.14",
   "description": "Browser A-side client for the POSRouter web SDK — connect / pay / void / refund over your own origin. Zero secrets, framework-agnostic.",
   "type": "module",
   "main": "src/index.js",

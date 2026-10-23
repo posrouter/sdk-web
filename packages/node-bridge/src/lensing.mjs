@@ -17,7 +17,7 @@
 
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
-import { connect as natsConnect, StringCodec } from "nats";
+import { connect as natsConnect, StringCodec, createInbox } from "nats";
 
 const sc = StringCodec();
 
@@ -59,6 +59,10 @@ function resolveInitUrl(base) {
 // ── Subjects: lensing.{acquirer}.{merchant}.{sub|_}.{terminal}.{verb} ──
 const SUB_PLACEHOLDER = "_";
 
+// Status-query terminal sentinel: `_ALL` as the terminal segment targets every terminal of the
+// merchant (e.g. lensing.SUPY.abc123._._ALL.query). Matches the Android / iOS SDKs.
+const BROADCAST_TERMINAL_ID = "_ALL";
+
 function subSegment(subMerchantId) {
   const t = (subMerchantId ?? "").trim();
   if (t === SUB_PLACEHOLDER) throw new Error(`subMerchantId must not be '${SUB_PLACEHOLDER}'`);
@@ -88,6 +92,7 @@ export const subjects = {
   voidVerb: (s) => `${namespacePrefix(s)}.void`,
   refund: (s) => `${namespacePrefix(s)}.refund`,
   claimed: (s) => `${namespacePrefix(s)}.claimed`,
+  query: (s) => `${namespacePrefix(s)}.query`,
 };
 
 // ── Wire payload builders (match the Kotlin toJsonString field-for-field) ──
@@ -435,6 +440,72 @@ export class Session extends EventEmitter {
     const subject = subjects.refund(scope);
     this.hub.nc.publish(subject, sc.encode(JSON.stringify(payload)));
     return { subject, payload, attemptId };
+  }
+
+  // Status query (NATS request/reply): publish to the query subject with a reply inbox and collect
+  // every terminal answer until `timeoutMs`. Mirrors the Android/iOS SDK: terminals that recorded
+  // the order answer; unknown orders stay silent, so an empty `answers` means "unknown", not "failed".
+  // Resolves with { queryId, orderId, answers } — NOT delivered over the SSE stream.
+  async query(req = {}) {
+    const lane = this.scope;
+    if (!lane) throw new LensingError("NOT_CONNECTED", "call connect() before queryStatus()");
+    const orderId = String(req.orderId ?? "").trim();
+    if (!orderId) throw new LensingError("VALIDATION", "orderId must not be blank");
+    const timeoutMs = Number(req.timeoutMs) > 0 ? Number(req.timeoutMs) : 5000;
+    const operation = req.operation ? String(req.operation).trim().toLowerCase() : null;
+    if (operation && operation !== "pay" && operation !== "refund") {
+      throw new LensingError("VALIDATION", "operation must be 'pay' or 'refund'");
+    }
+    const target = req.terminalId ? String(req.terminalId).trim() : "";
+    if (target === BROADCAST_TERMINAL_ID) {
+      throw new LensingError("VALIDATION", `terminalId '${BROADCAST_TERMINAL_ID}' is reserved; omit to broadcast`);
+    }
+    const isBroadcast = target === "";
+    const subMerchantId = isBroadcast ? null : (req.subMerchantId || lane.subMerchantId || null);
+    const scope = {
+      acquirerCode: this.hub.cfg.acquirerCode,
+      merchantId: lane.merchantId,
+      subMerchantId,
+      terminalId: isBroadcast ? BROADCAST_TERMINAL_ID : target,
+    };
+    const queryId = crypto.randomUUID();
+    const payload = {
+      queryId,
+      orderId,
+      acquirerCode: scope.acquirerCode,
+      merchantId: scope.merchantId,
+      terminalId: scope.terminalId,
+      requestedBy: this.hub.cfg.participantCode,
+      requestedAt: Date.now(),
+    };
+    if (req.attemptId) payload.attemptId = String(req.attemptId).trim();
+    if (operation) payload.operation = operation;
+    if (subMerchantId) payload.subMerchantId = subMerchantId;
+
+    const subject = subjects.query(scope);
+    const inbox = createInbox();
+    const sub = this.hub.nc.subscribe(inbox);
+    const answers = new Map();
+    const collector = (async () => {
+      for await (const m of sub) {
+        const text = sc.decode(m.data);
+        if (!text) continue; // empty = 503 "no responders" status, not an answer
+        let ans;
+        try { ans = JSON.parse(text); } catch { continue; }
+        if (!ans.orderId || String(ans.orderId).toLowerCase() !== orderId.toLowerCase()) continue;
+        if (ans.metadata?.queryId && ans.metadata.queryId !== queryId) continue;
+        const key = `${ans.terminalId || ""}|${ans.orderId || ""}|${ans.attemptId || ""}`;
+        if (!answers.has(key)) answers.set(key, ans);
+      }
+    })();
+    this.hub.nc.publish(subject, sc.encode(JSON.stringify(payload)), { reply: inbox });
+    await new Promise((r) => setTimeout(r, timeoutMs));
+    try { sub.unsubscribe(); } catch { /* already drained */ }
+    await collector.catch(() => {});
+    const list = [...answers.values()].sort(
+      (a, b) => (Number(a.metadata?.finalizedAt) || 0) - (Number(b.metadata?.finalizedAt) || 0)
+    );
+    return { subject, queryId, orderId, answers: list };
   }
 
   // User-initiated disconnect: drop the lane, keep the (now idle) session shell.

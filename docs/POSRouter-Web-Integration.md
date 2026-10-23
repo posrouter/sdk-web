@@ -144,6 +144,39 @@ await pr.refund({ orderId: "ORDER-9", amount: 500 });     // $5.00 refund
 await pr.disconnect();                                     // drop the lane
 ```
 
+### Query the final status of a transaction
+
+Lost track of a pay or refund (tab closed, network drop, result never arrived)? Reconcile it. The
+answers come back **in the promise** (not via the `result` event). Every terminal that recorded a
+final outcome answers; terminals that don't know the order stay silent, so an empty `answers` means
+"unknown", not "failed".
+
+```js
+const { answers } = await pr.queryStatus({
+  orderId: "ORDER-9",
+  terminalId: null,        // null/omit = ask every terminal of the merchant; or "TID001"
+  operation: null,         // "pay" | "refund" | null = both
+  timeoutMs: 5000,
+});
+// answers: array of final results, each { status, orderId, attemptId, amount, metadata, ... }
+// metadata.operation = "refund" on refund answers; metadata.queryId / metadata.finalizedAt added.
+```
+
+Wire-compatible with the Android/iOS/terminal SDKs (`lensing.{ACQ}.{MID}.{SUB|_}.{TID}.query`, or
+`…._._ALL.query` merchant-wide) — the bridge does the NATS request/reply on your server.
+
+### Abandon a pending payment locally
+
+```js
+pr.cancelPendingPayment("ORDER-9");             // stop surfacing this order's result event locally
+pr.cancelPendingPayment("ORDER-9", "ORDER-9#1"); // scope to one attempt
+```
+
+**Local only** — this just stops the browser from emitting that order's `result` event; it does
+**not** notify the terminal, so a charge already in progress can still complete. Reconcile with
+`queryStatus` if you abandoned locally and still need the real outcome. (Mirrors the native SDKs'
+`cancelPendingPayment`, adapted to the web's event model.)
+
 ### Events
 
 | Event | Payload |
@@ -154,6 +187,21 @@ await pr.disconnect();                                     // drop the lane
 | `error` | stream-level error (also fires on routine reconnects) |
 
 `status` on a result is `approved` / `declined` / `cancelled` / `error`.
+
+### Stream lifecycle
+
+The SSE result stream opens automatically on `new POSRouterClient()` (unless you pass
+`autoStream: false`). You can also manage it explicitly:
+
+```js
+pr.openStream();    // open the SSE result stream (no-op if already open; call after autoStream:false,
+                    // or in SSR once back in the browser / after passing opts.EventSource)
+pr.closeStream();   // close the stream but keep the client usable (reopen with openStream())
+pr.destroy();       // tear the client down entirely: closes the stream, drops listeners, resets state
+```
+
+Call `destroy()` when the component/page using the client unmounts so the SSE connection
+isn't leaked.
 
 ### Handling the result
 

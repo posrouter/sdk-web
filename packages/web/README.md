@@ -62,8 +62,13 @@ isn't opened; call `openStream()` in the browser (or inject `EventSource`). Call
 
 ### Methods
 
-`config()` · `connect(req)` · `pay(req)` · `void(req)` · `refund(req)` · `disconnect()` ·
-`openStream()` / `closeStream()` · `destroy()`.
+`config()` · `connect(req)` · `pay(req)` · `void(req)` · `refund(req)` · `queryStatus(req)` ·
+`cancelPendingPayment(orderId, attemptId?)` · `disconnect()` · `openStream()` / `closeStream()` ·
+`destroy()`.
+
+`queryStatus(req)` reconciles a lost pay/refund (resolves with `{ queryId, orderId, answers }`, not
+via the `result` event). `cancelPendingPayment` stops surfacing an order's result locally — it does
+not notify the terminal.
 
 Errors reject with `POSRouterClientError` carrying a `code` (e.g. `NOT_CONNECTED`, `LANE_MISMATCH`).
 
