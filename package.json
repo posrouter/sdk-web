@@ -13,6 +13,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "test": "npm test -w @posrouter/node-bridge",
     "example": "node --watch examples/minimal/server.mjs"
   }
 }

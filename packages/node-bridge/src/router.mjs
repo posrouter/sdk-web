@@ -30,6 +30,14 @@ const DEFAULT_REAP_MS = 15 * 60 * 1000; // drop tab-closed sessions idle > 15 mi
  *        is derived. Default: `req.sid`, else a `pr_sid` cookie (set if absent).
  * @param {(entry) => void} [opts.onAudit]  Called after every pay/void/refund with
  *        { t, sid, action, terminalId, merchantId, orderId, attemptId, amount, subject }.
+ * @param {(req) => ({terminalId, merchantId, subMerchantId?}|null|Promise)} [opts.resolveLane]
+ *        Decide on the SERVER which terminal this request may drive (e.g. from your register ↔ terminal
+ *        pairing). The page then cannot choose one. Return null to refuse. Asked again on every verb, so
+ *        a removed pairing stops working at once.
+ * @param {(payment) => any} [opts.onBeforeSend]  Awaited before a pay/refund leaves. Store it here; if this
+ *        throws, nothing is sent.
+ * @param {(type, payment, result?) => any} [opts.onTxn]  sent | not_sent | unconfirmed | claimed | result.
+ *        Called whether or not a page is still open. Save results here.
  * @param {string} [opts.sidCookie]         Session-id cookie name (default "pr_sid").
  * @param {number} [opts.reapIdleMs]        Idle-session reap TTL (default 15 min).
  * @param {boolean} [opts.prewarm]          Warm the NATS connection at mount (default true).
@@ -42,7 +50,7 @@ export function createBridgeRouter(opts = {}) {
   const onAudit = typeof opts.onAudit === "function" ? opts.onAudit : null;
 
   // One shared NATS connection (participant identity), one Session per browser.
-  const hub = new LensingHub(cfg);
+  const hub = new LensingHub(cfg, { onBeforeSend: opts.onBeforeSend, onTxn: opts.onTxn });
   const reaper = setInterval(() => hub.reapIdle(opts.reapIdleMs || DEFAULT_REAP_MS), 60 * 1000);
   reaper.unref?.();
 
@@ -68,18 +76,40 @@ export function createBridgeRouter(opts = {}) {
   router.get("/config", (_req, res) => {
     res.json({
       defaults: {
-        terminalId: cfg.defaultTerminalId,
-        merchantId: cfg.defaultMerchantId,
+        terminalId: opts.resolveLane ? "" : cfg.defaultTerminalId,
+        merchantId: opts.resolveLane ? "" : cfg.defaultMerchantId,
         currency: cfg.currency,
         acquirerCode: cfg.acquirerCode,
         participantCode: cfg.participantCode,
       },
+      laneFromServer: Boolean(opts.resolveLane),
       keyConfigured: Boolean(cfg.participantKey || cfg.natsToken),
       natsState: hub.natsState,
     });
   });
 
-  // SSE stream: state | result | raw | natserror for this browser's session.
+  // The lane the server allows this request, or null when the host left the choice to the page.
+  async function serverLane(req) {
+    if (!opts.resolveLane) return null;
+    const lane = await opts.resolveLane(req);
+    if (!lane || !nonBlank(lane.terminalId) || !nonBlank(lane.merchantId)) {
+      throw new LensingError("LANE_FORBIDDEN", "no terminal is paired for this request");
+    }
+    return { terminalId: lane.terminalId, merchantId: lane.merchantId, subMerchantId: lane.subMerchantId || null };
+  }
+
+  // Session for a verb, after re-checking that it still sits on the lane the server allows.
+  async function laneSession(req) {
+    const session = hub.session(req.sid);
+    const lane = await serverLane(req);
+    const at = session.scope;
+    if (lane && at && ["terminalId", "merchantId", "subMerchantId"].some((k) => (at[k] || null) !== lane[k])) {
+      throw new LensingError("LANE_MISMATCH", "the paired terminal has changed — connect again");
+    }
+    return session;
+  }
+
+  // SSE stream: state | claimed | result | raw | natserror for this browser's session.
   router.get("/events", (req, res) => {
     res.set({
       "Content-Type": "text/event-stream",
@@ -88,23 +118,18 @@ export function createBridgeRouter(opts = {}) {
     });
     res.flushHeaders?.();
     const session = hub.session(req.sid);
-    res.write(`event: state\ndata: ${JSON.stringify({ state: session.state })}\n\n`);
-    const onState = (s) => res.write(`event: state\ndata: ${JSON.stringify({ state: s })}\n\n`);
-    const onResult = (r) => res.write(`event: result\ndata: ${JSON.stringify(r)}\n\n`);
-    const onRaw = (r) => res.write(`event: raw\ndata: ${JSON.stringify(r)}\n\n`);
-    const onErr = (e) => res.write(`event: natserror\ndata: ${JSON.stringify(e)}\n\n`);
-    session.on("state", onState);
-    session.on("result", onResult);
-    session.on("raw", onRaw);
-    session.on("natserror", onErr);
+    // Every event carries an id; a reconnecting EventSource sends the last one back (Last-Event-ID)
+    // and gets what it missed.
+    const write = (e) => res.write(`id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+    const missed = session.since(req.headers["last-event-id"]);
+    missed.forEach(write);
+    write({ id: session.cursor, event: "state", data: { state: session.state } });
+    session.on("event", write);
     session.addSse(res);
     const ping = setInterval(() => res.write(": ping\n\n"), 25000);
     req.on("close", () => {
       clearInterval(ping);
-      session.off("state", onState);
-      session.off("result", onResult);
-      session.off("raw", onRaw);
-      session.off("natserror", onErr);
+      session.off("event", write);
       session.removeSse(res);
     });
   });
@@ -114,7 +139,12 @@ export function createBridgeRouter(opts = {}) {
       if (!cfg.participantKey && !cfg.natsToken) {
         return res.status(400).json({ error: "participantKey (or natsToken) not configured on the bridge", code: "NOT_CONFIGURED" });
       }
-      const { terminalId, merchantId, subMerchantId } = req.body || {};
+      const lane = await serverLane(req);
+      const asked = req.body || {};
+      if (lane && ["terminalId", "merchantId"].some((k) => nonBlank(asked[k]) && asked[k] !== lane[k])) {
+        throw new LensingError("LANE_MISMATCH", "the terminal is chosen by the server");
+      }
+      const { terminalId, merchantId, subMerchantId } = lane || asked;
       if (!nonBlank(terminalId) || !nonBlank(merchantId)) {
         return res.status(400).json({ error: "terminalId and merchantId are required", code: "VALIDATION" });
       }
@@ -125,12 +155,12 @@ export function createBridgeRouter(opts = {}) {
     }
   });
 
-  router.post("/pay", (req, res) => {
+  router.post("/pay", async (req, res) => {
     try {
       const txn = normalizeTxn(req.body);
       const bad = validateTxn(txn, { requireAmount: true });
       if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
-      const sent = hub.session(req.sid).publishPay(txn);
+      const sent = await (await laneSession(req)).publishPay(txn);
       emitAudit(onAudit, req, "pay", sent);
       res.json({ ok: true, ...sent });
     } catch (e) {
@@ -138,12 +168,12 @@ export function createBridgeRouter(opts = {}) {
     }
   });
 
-  router.post("/void", (req, res) => {
+  router.post("/void", async (req, res) => {
     try {
       const txn = normalizeTxn(req.body);
       const bad = validateTxn(txn, { requireAmount: false });
       if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
-      const sent = hub.session(req.sid).publishVoid(txn);
+      const sent = await (await laneSession(req)).publishVoid(txn);
       emitAudit(onAudit, req, "void", sent);
       res.json({ ok: true, ...sent });
     } catch (e) {
@@ -151,14 +181,27 @@ export function createBridgeRouter(opts = {}) {
     }
   });
 
-  router.post("/refund", (req, res) => {
+  router.post("/refund", async (req, res) => {
     try {
       const txn = normalizeTxn(req.body);
       const bad = validateTxn(txn, { requireAmount: true });
       if (bad) return res.status(400).json({ error: bad, code: "VALIDATION" });
-      const sent = hub.session(req.sid).publishRefund(txn);
+      const sent = await (await laneSession(req)).publishRefund(txn);
       emitAudit(onAudit, req, "refund", sent);
       res.json({ ok: true, ...sent });
+    } catch (e) {
+      sendErr(res, e);
+    }
+  });
+
+  // What the bridge already knows about a payment on this lane — for a page that was closed or reloaded.
+  // `payment: null` = this bridge has no record of it; that is not "not charged".
+  router.post("/payment", async (req, res) => {
+    try {
+      const { orderId, attemptId, kind } = req.body || {};
+      if (!nonBlank(orderId)) return res.status(400).json({ error: "orderId is required", code: "VALIDATION" });
+      const payment = (await laneSession(req)).payment({ orderId: String(orderId).trim(), attemptId, kind });
+      res.json({ ok: true, payment });
     } catch (e) {
       sendErr(res, e);
     }
@@ -168,7 +211,8 @@ export function createBridgeRouter(opts = {}) {
   // come back in THIS response. Empty `answers` = unknown (no terminal recorded the order), not failed.
   router.post("/query", async (req, res) => {
     try {
-      const result = await hub.session(req.sid).query(req.body || {});
+      const session = await laneSession(req);
+      const result = await session.query(opts.resolveLane ? { ...req.body, ...session.scope } : req.body || {});
       emitAudit(onAudit, req, "query", { subject: result.subject, orderId: result.orderId });
       res.json({ ok: true, ...result });
     } catch (e) {
@@ -217,6 +261,15 @@ export function normalizeConfig(c) {
     clientName: c.clientName || "posrouter-web-bridge",
     defaultTerminalId: c.defaultTerminalId || "TID001",
     defaultMerchantId: c.defaultMerchantId || "",
+    // Timings (ms); undefined = the default in lensing.mjs.
+    confirmMs: c.confirmMs, // broker confirmation of a send (5 s)
+    redialMinMs: c.redialMinMs, // reconnect backoff (250 ms …
+    redialMaxMs: c.redialMaxMs, // … 10 s)
+    reconcileMs: c.reconcileMs, // wait for terminal answers after an outage (5 s)
+    chaseMs: c.chaseMs, // first pause before asking again, then doubling to 5 min (5 s)
+    watchMs: c.watchMs, // how long to wait for a payment's result (24 h)
+    lateMs: c.lateMs, // keep listening after a negative result (1 h)
+    retainMs: c.retainMs, // keep finished payments in memory (24 h)
   };
 }
 
@@ -349,15 +402,26 @@ function emitAudit(onAudit, req, action, sent) {
   }
 }
 
+// Safe to show: our own wording, no upstream detail.
+const CLIENT_ERRORS = {
+  VALIDATION: 400,
+  LANE_FORBIDDEN: 403,
+  NOT_CONNECTED: 409,
+  LANE_MISMATCH: 409,
+  DUPLICATE_ATTEMPT: 409,
+  NOT_RECORDED: 503,
+  SEND_UNCONFIRMED: 504,
+};
+
 function sendErr(res, e) {
   const code = e instanceof LensingError ? e.code : "ERROR";
-  if (code === "NOT_CONNECTED" || code === "LANE_MISMATCH") {
-    return res.status(409).json({ error: e.message, code });
+  const status = CLIENT_ERRORS[code];
+  if (status) {
+    return res.status(status).json({ error: e.message, code, ...(e.payment ? { payment: e.payment } : {}) });
   }
   // GATEWAY_ERROR / NATS / unexpected: the raw message can carry upstream error
   // bodies and internal NATS topology (nats://host:4222). Log server-side, send
   // the browser only a code + generic text.
   console.error(`[posrouter] ${code}: ${e?.message || e}`);
-  const status = code === "GATEWAY_ERROR" ? 502 : 500;
-  res.status(status).json({ error: "bridge could not complete the request", code });
+  res.status(code === "GATEWAY_ERROR" ? 502 : 500).json({ error: "bridge could not complete the request", code });
 }

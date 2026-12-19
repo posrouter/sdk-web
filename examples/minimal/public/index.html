@@ -70,6 +70,7 @@
         for (const id of ["pay", "void", "refund", "disconnect"]) $(id).disabled = !live;
         log("· state", s);
       });
+      pr.on("claimed", (c) => log("← claimed", c));
       pr.on("result", (r) => log("← result", r));
       pr.on("natserror", (e) => log("⚠ nats", e));
       // 'error' fires on routine SSE reconnects too; a real outage surfaces as

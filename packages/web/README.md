@@ -23,6 +23,7 @@ import { POSRouterClient } from "@posrouter/web";
 const pr = new POSRouterClient({ baseUrl: "/api" });
 
 pr.on("state",  (s) => {/* idle | connected | reconnecting | failed */});
+pr.on("claimed", (c) => {/* the terminal has picked it up */});
 pr.on("result", (r) => console.log("payment", r.status, r));
 
 await pr.connect({ terminalId: "TID001", merchantId: "M-1" });
@@ -55,6 +56,7 @@ isn't opened; call `openStream()` in the browser (or inject `EventSource`). Call
 | Event | Payload |
 |---|---|
 | `state` | `"idle" \| "connected" \| "reconnecting" \| "failed"` |
+| `claimed` | `{ orderId, attemptId }` — the terminal picked it up. Without it the terminal may be offline. |
 | `result` | parsed `PaymentResult` from the terminal |
 | `raw` | `{ subject, data }` — raw wire result |
 | `natserror` | `{ detail }` — async NATS/permission error |
@@ -62,15 +64,20 @@ isn't opened; call `openStream()` in the browser (or inject `EventSource`). Call
 
 ### Methods
 
-`config()` · `connect(req)` · `pay(req)` · `void(req)` · `refund(req)` · `queryStatus(req)` ·
-`cancelPendingPayment(orderId, attemptId?)` · `disconnect()` · `openStream()` / `closeStream()` ·
+`config()` · `connect(req)` · `pay(req)` · `void(req)` · `refund(req)` · `getPayment(req)` ·
+`queryStatus(req)` · `cancelPendingPayment(orderId, attemptId?)` · `disconnect()` · `openStream()` / `closeStream()` ·
 `destroy()`.
 
 `queryStatus(req)` reconciles a lost pay/refund (resolves with `{ queryId, orderId, answers }`, not
 via the `result` event). `cancelPendingPayment` stops surfacing an order's result locally — it does
 not notify the terminal.
 
-Errors reject with `POSRouterClientError` carrying a `code` (e.g. `NOT_CONNECTED`, `LANE_MISMATCH`).
+`getPayment({ orderId })` returns what the bridge knows, or `null`. Call it first when a page reopens: the
+page is then attached to that payment again and still gets its `result`.
+
+Errors reject with `POSRouterClientError` carrying a `code`. After `SEND_UNCONFIRMED` or
+`DUPLICATE_ATTEMPT`, `error.payment` is the payment as the bridge knows it; do not charge again before
+checking it.
 
 ## Notes
 
@@ -80,6 +87,5 @@ Errors reject with `POSRouterClientError` carrying a `code` (e.g. `NOT_CONNECTED
   POSTs), so the stream and the verbs always share one bridge session — no first-paint race. Serve
   the client and the bridge on the **same origin** (the bridge emits no CORS headers by default).
 - A real NATS outage surfaces as state `"failed"`; routine SSE reconnects fire an `error` event but
-  leave state intact. **Results emitted during a reconnect gap are not replayed** (no `Last-Event-ID`
-  buffer yet) — confirm final outcomes out-of-band for anything that must not be missed.
+  leave state intact, and events missed during the gap are replayed.
 - TypeScript types ship in [`types/index.d.ts`](types/index.d.ts).

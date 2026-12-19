@@ -49,6 +49,7 @@ export interface ConnectResult {
   ok: true;
   subjectPrefix: string;
   resultSubject: string;
+  lane: ConnectRequest;
 }
 
 export interface SendResult {
@@ -66,6 +67,8 @@ export interface BridgeConfig {
     acquirerCode: string;
     participantCode: string;
   };
+  /** The bridge decides the terminal; call connect() without arguments. */
+  laneFromServer: boolean;
   keyConfigured: boolean;
   natsState: string;
 }
@@ -80,8 +83,38 @@ export interface PaymentResult {
   [k: string]: unknown;
 }
 
+export type PaymentState =
+  | "sending" | "sent" | "unconfirmed" | "claimed"
+  | "approved" | "declined" | "cancelled" | "error";
+
+/** A payment as the bridge knows it, independent of any open page. */
+export interface TrackedPayment {
+  kind: "pay" | "refund";
+  terminalId: string;
+  merchantId: string;
+  subMerchantId: string | null;
+  orderId: string;
+  attemptId: string;
+  amount: number;
+  currency: string;
+  status: PaymentState;
+  sentAt: number;
+  claimedAt: number | null;
+  updatedAt: number;
+  result: PaymentResult | null;
+}
+
+export interface QueryResult {
+  ok: true;
+  queryId: string;
+  orderId: string;
+  /** Empty = unknown, not "not charged". */
+  answers: PaymentResult[];
+}
+
 export type POSRouterEvent =
   | "state"
+  | "claimed"
   | "result"
   | "raw"
   | "natserror"
@@ -89,8 +122,9 @@ export type POSRouterEvent =
   | "error";
 
 export class POSRouterClientError extends Error {
-  constructor(code: string, message: string);
+  constructor(code: string, message: string, payment?: TrackedPayment);
   code: string;
+  payment?: TrackedPayment;
 }
 
 export class POSRouterClient {
@@ -104,12 +138,14 @@ export class POSRouterClient {
   readonly sessionId: string;
 
   on(event: "state", fn: (state: LaneState) => void): () => void;
+  on(event: "claimed", fn: (claim: { orderId: string; attemptId: string }) => void): () => void;
   on(event: "result", fn: (result: PaymentResult) => void): () => void;
   on(event: "raw", fn: (raw: { subject: string; data: string }) => void): () => void;
   on(event: "natserror", fn: (err: { detail: unknown }) => void): () => void;
   on(event: "open" | "error", fn: (ev: unknown) => void): () => void;
 
   off(event: "state", fn: (state: LaneState) => void): void;
+  off(event: "claimed", fn: (claim: { orderId: string; attemptId: string }) => void): void;
   off(event: "result", fn: (result: PaymentResult) => void): void;
   off(event: "raw", fn: (raw: { subject: string; data: string }) => void): void;
   off(event: "natserror", fn: (err: { detail: unknown }) => void): void;
@@ -119,10 +155,18 @@ export class POSRouterClient {
   closeStream(): void;
 
   config(): Promise<BridgeConfig>;
-  connect(req: ConnectRequest): Promise<ConnectResult>;
+  /** Omit the argument when the bridge picks the terminal (`config().laneFromServer`). */
+  connect(req?: ConnectRequest): Promise<ConnectResult>;
   pay(req: PayRequest): Promise<SendResult>;
   void(req: VoidRequest): Promise<SendResult>;
   refund(req: RefundRequest): Promise<SendResult>;
+  /** null = the bridge has no record; not "not charged". */
+  getPayment(req: { orderId: string; attemptId?: string; kind?: "pay" | "refund" }): Promise<TrackedPayment | null>;
+  queryStatus(req: {
+    orderId: string; terminalId?: string; attemptId?: string;
+    operation?: "pay" | "refund"; subMerchantId?: string; timeoutMs?: number;
+  }): Promise<QueryResult>;
+  cancelPendingPayment(orderId: string, attemptId?: string | null): void;
   disconnect(): Promise<{ ok: true }>;
   destroy(): void;
 }

@@ -15,7 +15,7 @@ A web page can't do what the native SDKs do in-process, for two hard reasons:
 
 1. **The participant key must never ship to the browser.** The Gateway `/init` HMAC
    handshake (and the NATS credential it returns) depends on the alliance secret.
-2. **A browser can't open a raw TCP NATS connection** (`nats://…:4222`).
+2. **The NATS credential covers every merchant of the participant**, so a page must not connect to NATS itself.
 
 So the SDK is split across the trust boundary:
 
@@ -56,6 +56,7 @@ import { POSRouterClient } from "@posrouter/web";
 
 const pr = new POSRouterClient({ baseUrl: "/api" });
 pr.on("state",  (s) => {/* idle | connected | reconnecting | failed */});
+pr.on("claimed", (c) => {/* the terminal has picked it up */});
 pr.on("result", (r) => console.log(r.status, r));
 
 await pr.connect({ terminalId: "TID001", merchantId: "M-1" });
@@ -73,9 +74,9 @@ node --env-file=.env server.mjs                    # http://localhost:8787
 
 ## Status
 
-**v0.1 — skeleton.** Wire core extracted verbatim from the proven `demo-website` bridge; REST/SSE
-surface productized into a mountable router; browser client + types. Not yet published to a registry,
-no automated tests, Level-3 (asymmetric) not implemented. See [`COLLAB.md`](../COLLAB.md) for the
+The bridge follows every payment to its result on the server, so a closed page or a dropped
+connection does not lose it. `npm test` covers this against an in-process fake NATS server, over TCP
+and WebSocket. Not yet published to a registry; Level-3 (asymmetric) not implemented. See [`COLLAB.md`](../COLLAB.md) for the
 current handoff state and the roadmap.
 
 ## Layout

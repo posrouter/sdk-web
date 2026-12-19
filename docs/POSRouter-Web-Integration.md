@@ -66,6 +66,9 @@ app.use(yourAuthMiddleware);
 
 app.use("/api", createBridgeRouter({
   config: configFromEnv(),                     // reads the env vars below
+  resolveLane: (req) => terminalFor(req.user),  // which terminal this user may drive
+  onBeforeSend: (payment) => db.save(payment),  // if this throws, nothing is sent
+  onTxn: (type, payment, result) => db.update(type, payment, result), // runs even if the page is closed
   onAudit: (entry, req) => log(entry, req.user) // optional: audit each pay/void/refund
 }));
 
@@ -85,6 +88,11 @@ CURRENCY=NZD
 DEFAULT_TERMINAL_ID=TID001
 DEFAULT_MERCHANT_ID=M-1001
 ```
+
+With `resolveLane` the page calls `pr.connect()` without arguments and cannot pick another terminal.
+
+After a server restart, call `router.lensingHub.resume(payment)` for each stored payment that has no
+result yet. The bridge asks the terminal and keeps listening.
 
 Call `router.dispose()` on shutdown if you create bridges dynamically (tests, HMR).
 
@@ -112,7 +120,7 @@ await pr.connect({ terminalId: "TID001", merchantId: "M-1001" });
 await pr.pay({ orderId: "ORDER-9", amount: 1250, remark: "Table 4" });
 ```
 
-`pay()` (and `void`/`refund`) resolve when the request is **accepted by the bridge** — the
+`pay()` (and `void`/`refund`) resolve when the request **has reached the NATS server** — the
 actual **payment outcome arrives asynchronously on the `result` event**, so drive your UI
 from `pr.on("result", …)`, not from the `pay()` return value.
 
@@ -165,6 +173,17 @@ const { answers } = await pr.queryStatus({
 Wire-compatible with the Android/iOS/terminal SDKs (`lensing.{ACQ}.{MID}.{SUB|_}.{TID}.query`, or
 `…._._ALL.query` merchant-wide) — the bridge does the NATS request/reply on your server.
 
+### Page closed or reloaded during a payment
+
+```js
+await pr.connect();
+const p = await pr.getPayment({ orderId: "ORDER-9" });
+// p.status: sent | claimed | unconfirmed | approved | declined | cancelled | error
+```
+
+The page is attached to that payment again, so `result` still arrives. `null` means the bridge has no
+record, **not** that the customer was not charged.
+
 ### Abandon a pending payment locally
 
 ```js
@@ -182,6 +201,7 @@ pr.cancelPendingPayment("ORDER-9", "ORDER-9#1"); // scope to one attempt
 | Event | Payload |
 |---|---|
 | `state` | `"idle" \| "connected" \| "reconnecting" \| "failed"` |
+| `claimed` | `{ orderId, attemptId }` — the terminal picked the payment up |
 | `result` | the payment outcome — `{ status, orderId, amount, ... }` |
 | `natserror` | async network/permission error |
 | `error` | stream-level error (also fires on routine reconnects) |
@@ -212,8 +232,10 @@ at all. So:
 - Drive your UI from `pr.on("result", …)`, correlated by `orderId` (every result carries the
   `orderId` + `attemptId` you sent — see the example below).
 - Show a "waiting on terminal" state between `pay()` resolving and the `result` event.
-- **Set your own timeout** for a pay that never resolves, and reconcile final status
-  server-side (the live stream is not a system of record — see §7).
+- No `claimed` after a few seconds: the terminal is probably offline. Tell the cashier.
+- **Set your own timeout** for a pay that never resolves, and treat it as unknown, not as declined.
+- A `cancelled` can be followed by `approved` when the customer paid just before the cancel arrived.
+  `approved` is final.
 
 ```js
 let currentOrderId = "ORDER-9";
@@ -257,7 +279,11 @@ Rejections are `POSRouterClientError` with a `.code`:
 | Code | Meaning / action |
 |---|---|
 | `VALIDATION` | Blank `orderId` or non-positive `amount`. Fix the request. |
-| `NOT_CONNECTED` | Call `connect()` before pay/void/refund. |
+| `NOT_CONNECTED` | No lane, or the link to the terminal network is down. Nothing was sent; safe to retry. |
+| `NOT_RECORDED` | Your `onBeforeSend` failed. Nothing was sent; safe to retry. |
+| `SEND_UNCONFIRMED` | The link failed while sending. The terminal may have it: check first, **do not charge again**. |
+| `DUPLICATE_ATTEMPT` | This attempt was already sent; `error.payment` has its status. |
+| `LANE_FORBIDDEN` | `resolveLane` found no terminal for this request. |
 | `LANE_MISMATCH` | The verb's terminal/merchant doesn't match the connected lane. |
 | `NOT_CONFIGURED` | The bridge has no key configured (server setup). |
 | `NO_SESSION` | Session id could not be resolved (server misconfiguration). |
@@ -289,10 +315,8 @@ try {
 
 - **Amounts are always integer cents** (`$12.50` → `1250`).
 - **`orderId` must be unique per payment and non-blank.**
-- **Confirm outcomes server-side too.** The result is delivered over a live stream (SSE);
-  a result emitted during a brief reconnect gap is **not replayed**, so for anything that
-  must not be missed, also confirm the final status via your own backend / an order-status
-  check.
+- **Save outcomes on the server** with `onTxn`. The page is for display; it may be closed when the
+  result arrives.
 - **Remote-only.** There is no same-device / local-acquirer path in the browser.
 
 ## 8. Runnable example

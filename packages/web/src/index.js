@@ -13,7 +13,7 @@
 //   await pr.connect({ terminalId: "TID001", merchantId: "M-1" });
 //   await pr.pay({ orderId: "ORDER-9", amount: 1250 }); // amount = minor units (cents)
 //
-// Events: 'state' | 'result' | 'raw' | 'natserror' | 'open' | 'error'.
+// Events: 'state' | 'claimed' | 'result' | 'raw' | 'natserror' | 'open' | 'error'.
 
 const VERBS = ["pay", "void", "refund"];
 
@@ -92,13 +92,14 @@ export class POSRouterClient {
       if (r && this._isAbandoned(r)) return;
       this._emit("result", r);
     });
+    // The terminal has picked the payment up. Until then it may be offline.
+    this._es.addEventListener("claimed", (ev) => this._emit("claimed", safeParse(ev.data)));
     this._es.addEventListener("raw", (ev) => this._emit("raw", safeParse(ev.data)));
     this._es.addEventListener("natserror", (ev) => this._emit("natserror", safeParse(ev.data)));
     this._es.addEventListener("error", (ev) => {
       // readyState 2 = CLOSED (terminal, EventSource won't retry). 0 = the normal
       // transient reconnect — leave state alone and let it come back.
-      // NOTE: results the bridge emitted during a gap are NOT replayed yet (no
-      // Last-Event-ID buffer) — see the SDK README "Known limitations".
+      // On a transient reconnect the bridge replays what was missed (Last-Event-ID).
       if (this._es && this._es.readyState === 2) {
         this.state = "failed";
         this._emit("state", "failed");
@@ -119,10 +120,13 @@ export class POSRouterClient {
   }
 
   // ── lane + verbs ──────────────────────────────────────────────────────────
-  /** Connect a lane (terminal + merchant). Results only arrive on the connected lane. */
+  /**
+   * Connect a lane. Results only arrive on the connected lane. Call it without arguments when the
+   * bridge picks the terminal (`config().laneFromServer`).
+   */
   async connect({ terminalId, merchantId, subMerchantId } = {}) {
     const info = await this._post("/connect", { terminalId, merchantId, subMerchantId });
-    this.lane = { terminalId, merchantId, subMerchantId: subMerchantId || null };
+    this.lane = info.lane || { terminalId, merchantId, subMerchantId: subMerchantId || null };
     return info;
   }
 
@@ -145,6 +149,17 @@ export class POSRouterClient {
     const r = await this._post("/disconnect", {});
     this.lane = null;
     return r;
+  }
+
+  /**
+   * What the bridge knows about a payment on this lane, or null. Call it first when a page (re)opens:
+   * it also re-attaches this page, so the `result` event still arrives. null is "no record here",
+   * not "not charged".
+   * @param {{orderId:string, attemptId?:string, kind?:"pay"|"refund"}} req
+   */
+  async getPayment(req = {}) {
+    if (!this.lane) throw new POSRouterClientError("NOT_CONNECTED", "call connect() before getPayment()");
+    return (await this._post("/payment", req)).payment;
   }
 
   /**
@@ -223,7 +238,7 @@ export class POSRouterClient {
       }
     }
     if (!res.ok) {
-      throw new POSRouterClientError(data?.code || `HTTP_${res.status}`, data?.error || `HTTP ${res.status}`);
+      throw new POSRouterClientError(data?.code || `HTTP_${res.status}`, data?.error || `HTTP ${res.status}`, data?.payment);
     }
     if (data === null && text) {
       // 2xx but not JSON — a reverse proxy / login wall returning HTML. Surface
@@ -235,10 +250,11 @@ export class POSRouterClient {
 }
 
 export class POSRouterClientError extends Error {
-  constructor(code, message) {
+  constructor(code, message, payment) {
     super(message);
     this.name = "POSRouterClientError";
     this.code = code;
+    if (payment) this.payment = payment; // DUPLICATE_ATTEMPT / SEND_UNCONFIRMED: the payment as the bridge knows it
   }
 }
 
