@@ -1,6 +1,6 @@
 {
   "name": "posrouter-web-example-minimal",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Minimal host mounting the POSRouter bridge router + a one-page A-side UI.",
